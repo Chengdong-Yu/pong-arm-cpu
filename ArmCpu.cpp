@@ -52,7 +52,11 @@ static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
 static IOCPUInterruptController *gController;
 /* Published SPI owners, following Sheng's GIC integration. CPU topology,
  * PSCI and timer setup stay on the existing Pong path. */
-struct SpiOwner {uint32_t id;void (*handler)(void *);void *context;uint64_t count;};
+struct SpiOwner {
+  uint32_t id;void (*handler)(void *);void *context;uint64_t count;
+  struct {void (*handler)(void *);void *context;} shared[4]{};
+  uint32_t sharers=0;
+};
 static SpiOwner gSpi[64];
 static uint32_t gSpiUsed,gSpiRegistering;
 static uintptr_t gDist;
@@ -317,7 +321,8 @@ bool ArmCpu::start(IOService *provider)
     return true;
   }
 
-  // Register every processor before waking any of them.
+  // XNU's topology must have an IOCPU for every enabled DT processor before
+  // PSCI CPU_ON can publish secondary processors to the scheduler.
   OSIterator *iter = provider->getProvider()->getChildIterator(gIOServicePlane);
   if (iter) {
     IOService *nub;
@@ -461,6 +466,8 @@ void ArmCpu::interrupt(void)
       __asm__ volatile("dsb sy":::"memory");
       __atomic_fetch_add(&owner->count,1,__ATOMIC_RELAXED);
       owner->handler(owner->context);
+      const uint32_t sharers=__atomic_load_n(&owner->sharers,__ATOMIC_ACQUIRE);
+      for(uint32_t n=0;n<sharers;n++)owner->shared[n].handler(owner->shared[n].context);
       __asm__ volatile("dsb sy":::"memory");
       // The device callback clears its level source before GIC EOI/unmask.
       __asm__ volatile("msr icc_eoir1_el1, %0\n\tisb"::"r"(id):"memory");
@@ -512,6 +519,30 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(v
   }
   __atomic_store_n(&gSpiRegistering,0,__ATOMIC_RELEASE);
   return result;
+}
+
+// Additive shared level-SPI interface used by TLMM pin owners. Registration
+// publishes immutable boot-lifetime callbacks; IRQ takes no registry lock.
+extern "C" IOReturn armcpu_spi_share(uint32_t intid,void (*handler)(void *),void *context)
+{
+  if(!handler||!gDist||!armcpu_gic_ready)return kIOReturnNotReady;
+  const uint32_t used=__atomic_load_n(&gSpiUsed,__ATOMIC_ACQUIRE);
+  SpiOwner *owner=nullptr;
+  for(uint32_t n=0;n<used;n++)if(gSpi[n].id==intid){owner=&gSpi[n];break;}
+  if(!owner)return armcpu_spi_attach(intid,false,handler,context,nullptr,nullptr);
+  uint32_t free=0;
+  if(!__atomic_compare_exchange_n(&gSpiRegistering,&free,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return kIOReturnBusy;
+  IOReturn result=kIOReturnSuccess;
+  const unsigned shift=(intid%16)*2+1;
+  if(read32(gDist,0xc00+(intid/16)*4)&(1u<<shift))result=kIOReturnBadArgument;
+  bool exists=owner->handler==handler&&owner->context==context;
+  const uint32_t count=__atomic_load_n(&owner->sharers,__ATOMIC_ACQUIRE);
+  for(uint32_t n=0;n<count;n++)if(owner->shared[n].handler==handler&&owner->shared[n].context==context)exists=true;
+  if(!result&&!exists) {
+    if(count>=sizeof owner->shared/sizeof owner->shared[0])result=kIOReturnNoResources;
+    else {owner->shared[count]={handler,context};__atomic_store_n(&owner->sharers,count+1,__ATOMIC_RELEASE);}
+  }
+  __atomic_store_n(&gSpiRegistering,0,__ATOMIC_RELEASE);return result;
 }
 
 void ArmCpu::signalCPU(IOCPU *target)
